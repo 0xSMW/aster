@@ -36,6 +36,26 @@ Outputs:
 - JSON: `.context/ml/bench/results.json`
 - Markdown: `.context/ml/bench/results.md`
 
+## Dominance Gate (>=20% Faster, Big Profile)
+
+Run CPU+Metal big-profile comparisons and fail non-zero if any benchmark is
+slower than the dominance ratio:
+
+```bash
+bash tools/ml/bench/dominance.sh
+```
+
+This writes a summary table under `.context/ml/bench/dominance/.../summary.md`
+plus per-run `results.json`/`results.md` artifacts.
+
+Common knobs:
+
+- `ML_DOMINANCE_RATIO=0.80` (default: 0.80)
+- `ML_DOMINANCE_RUNS=7`
+- `ML_DOMINANCE_WARMUP=1`
+- `ML_DOMINANCE_DEVICES="cpu metal"` (default)
+- `ML_DOMINANCE_PROFILES="big"` (default; use `"small big"` to print both)
+
 Common knobs:
 
 - `ML_COMPARE_RUNS=7`

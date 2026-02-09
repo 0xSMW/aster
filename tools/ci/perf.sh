@@ -97,5 +97,11 @@ bash "$ROOT/tools/bench/run.sh"
 # Optional: ML perf compare vs python tinygrad baseline.
 # Enable via: PERF_ML=1 tools/ci/perf.sh
 if [[ -n "${PERF_ML:-}" && "${PERF_ML}" != "0" ]]; then
-  bash "$ROOT/tools/ml/bench/compare.sh"
+  # Optionally enforce >=20% dominance on the big profile (CPU + Metal).
+  # Enable via: PERF_ML_DOMINANCE=1 PERF_ML=1 tools/ci/perf.sh
+  if [[ -n "${PERF_ML_DOMINANCE:-}" && "${PERF_ML_DOMINANCE}" != "0" ]]; then
+    bash "$ROOT/tools/ml/bench/dominance.sh"
+  else
+    bash "$ROOT/tools/ml/bench/compare.sh"
+  fi
 fi

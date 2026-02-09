@@ -2615,3 +2615,35 @@ Config: `aster_inner_warmup=1`, `aster_metal_async=1`
 Notes:
 - `aster_inner_warmup=1` runs one untimed iteration inside each Aster process, so device/kernel initialization does not pollute steady-state timings.
 - `aster_metal_async=1` batches Metal ops into a single pending command buffer until a sync point (typically when CPU touches tensor memory).
+
+## Run 062 — ML dominance gate (Aster vs python tinygrad, CPU+Metal, small+big)
+Command: `ML_DOMINANCE_PROFILES="small big" bash tools/ml/bench/dominance.sh` (ML_DOMINANCE_RUNS=7, ML_DOMINANCE_WARMUP=1, ML_DOMINANCE_RATIO=0.80)
+
+Date: 2026-02-09
+
+### Toolchains
+- host: Darwin Stephens-MacBook-Pro.local 24.6.0 arm64
+- clang: Apple clang version 17.0.0 (clang-1700.6.4.2)
+- rustc: rustc 1.92.0 (ded5c06cf 2025-12-08) (Homebrew)
+- python3: Python 3.14.2
+- tinygrad sha: 510b65489ec6aa9b5fd7d0be5fe14dfab0b163c9
+
+### Runtime (median ns)
+| profile | device | bench | aster median | tinygrad median | aster/tinygrad |
+|---|---|---|---:|---:|---:|
+| big | cpu | autograd_matmul | 1973000 | 12889000 | 0.153x |
+| big | cpu | train_mlp | 2768000 | 111125000 | 0.025x |
+| big | cpu | sdpa_forward | 1332000 | 9131000 | 0.146x |
+| big | metal | autograd_matmul | 7793000 | 13304000 | 0.586x |
+| big | metal | train_mlp | 9967000 | 116425000 | 0.086x |
+| big | metal | sdpa_forward | 3286000 | 9768000 | 0.336x |
+| small | cpu | autograd_matmul | 69000 | 32015000 | 0.002x |
+| small | cpu | train_mlp | 298000 | 151184000 | 0.002x |
+| small | cpu | sdpa_forward | 53000 | 18607000 | 0.003x |
+| small | metal | autograd_matmul | 10263000 | 32601000 | 0.315x |
+| small | metal | train_mlp | 12162000 | 156164000 | 0.078x |
+| small | metal | sdpa_forward | 3732000 | 18969000 | 0.197x |
+
+Notes:
+- Dominance contract: require `aster/tinygrad <= 0.80x` on the big profile (Aster >=20% faster).
+- Report artifacts: `.context/ml/bench/dominance/20260209T164957/summary.md`.

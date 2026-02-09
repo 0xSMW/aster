@@ -165,6 +165,13 @@ bash tools/ml/run.sh
 
 # Compile+run ML microbenches (compile clean + compile noop + runtime median).
 bash tools/ml/bench/run.sh
+
+# Compare Aster vs python tinygrad (see tools/ml/bench/README.md).
+# Requires a tinygrad checkout at libraries/tinygrad (gitignored).
+bash tools/ml/bench/compare.sh
+
+# Enforce >=20% dominance on the "big" profile (CPU + Metal), with a single command.
+bash tools/ml/bench/dominance.sh
 ```
 
 See `docs/ml/README.md` for details.
