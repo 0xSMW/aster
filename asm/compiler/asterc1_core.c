@@ -3337,6 +3337,7 @@ typedef struct {
 enum {
   UNIT_FLAG_NET = 1u << 0, // unit imports core.net/core.http
   UNIT_FLAG_METAL = 1u << 1, // unit imports aster_ml.runtime.ops_metal
+  UNIT_FLAG_ACCEL = 1u << 2, // unit imports aster_ml.runtime.ops_blas (macOS Accelerate)
 };
 
 // sha256 (minimal, portable)
@@ -4030,6 +4031,7 @@ AsterUnit* asterc1__unit_from_entry(const char* in_path, const uint8_t* entry_sr
   sha256_init(&hu);
   bool needs_net = false;
   bool needs_metal = false;
+  bool needs_accel = false;
 
   for (size_t i = 0; i < g.norder; i++) {
     ModNode* n = g.order[i];
@@ -4045,6 +4047,9 @@ AsterUnit* asterc1__unit_from_entry(const char* in_path, const uint8_t* entry_sr
     }
     if (strcmp(rel, "src/aster_ml/runtime/ops_metal.as") == 0) {
       needs_metal = true;
+    }
+    if (strcmp(rel, "src/aster_ml/runtime/ops_blas.as") == 0) {
+      needs_accel = true;
     }
 
     bb_append_cstr(&out, "# --- module: ");
@@ -4088,6 +4093,7 @@ AsterUnit* asterc1__unit_from_entry(const char* in_path, const uint8_t* entry_sr
   u->flags = 0;
   if (needs_net) u->flags |= UNIT_FLAG_NET;
   if (needs_metal) u->flags |= UNIT_FLAG_METAL;
+  if (needs_accel) u->flags |= UNIT_FLAG_ACCEL;
   u->net_obj_abs = needs_net ? path_join3(root_abs, "tools/build/out/net_tls_rt.o", "") : NULL;
   u->metal_obj_abs = needs_metal ? path_join3(root_abs, "tools/build/out/ml_metal_rt.o", "") : NULL;
   return u;
@@ -4256,7 +4262,7 @@ static void unit_cache_key(const AsterUnit* u, uint8_t out_key[32]) {
   if (obj && obj[0] && !(obj[0] == '0' && obj[1] == 0)) {
     cache_key_add_file_hash(&s, "obj=", obj);
   }
-  if (env_enabled("ASTER_LINK_ACCELERATE")) {
+  if ((u->flags & UNIT_FLAG_ACCEL) || env_enabled("ASTER_LINK_ACCELERATE")) {
     sha256_update(&s, "accel=1\n", 8);
   } else {
     sha256_update(&s, "accel=0\n", 8);

@@ -13,6 +13,7 @@ use aster_ml.tensor
 use aster_ml.gradient
 use aster_ml.dtype
 use aster_ml.device
+use aster_ml.runtime.ops_metal
 
 # libm (macOS: in libSystem; Linux may require -lm)
 extern def expf(x is f32) returns f32
@@ -277,6 +278,8 @@ def sdpa_forward(out is mut ref Tensor, q is mut ref Tensor, k is mut ref Tensor
         return 1
     if (*q).ndim != 3 or (*k).ndim != 3 or (*v).ndim != 3 then
         return 1
+    if (*q).device != (*k).device or (*q).device != (*v).device then
+        return 1
     if tensor_is_contiguous(q) == 0 or tensor_is_contiguous(k) == 0 or tensor_is_contiguous(v) == 0 then
         return 1
 
@@ -290,59 +293,147 @@ def sdpa_forward(out is mut ref Tensor, q is mut ref Tensor, k is mut ref Tensor
     if ksh[2] != qsh[2] or vsh[2] != qsh[2] then
         return 1
 
-    if tensor_init_contiguous(out, DT_F32, DEV_CPU, 3, qsh) != 0 then
-        return 1
-
     var batch is usize = qsh[0]
     var seq is usize = qsh[1]
     var dim is usize = qsh[2]
     if dim == 0 then
         return 1
+    if tensor_init_contiguous(out, DT_F32, (*q).device, 3, qsh) != 0 then
+        return 1
+    if batch == 0 or seq == 0 then
+        return 0
     var scale is f32 = 1.0 / sqrtf(dim)
 
-    var tmp is slice of f32 = malloc(seq * 4)
-    if tmp is null then
+    # scratch: scores/probs are (seq, seq), reused across batches
+    var dims2 is slice of usize = malloc(2 * 8)
+    if dims2 is null then
+        tensor_free(out)
+        return 1
+    dims2[0] = seq
+    dims2[1] = seq
+    var scores is Tensor
+    tensor_reset(&scores)
+    if tensor_init_contiguous(&scores, DT_F32, (*q).device, 2, dims2) != 0 then
+        free(dims2)
         tensor_free(out)
         return 1
 
-    var qp is slice of f32 = tensor_data_ptr(q)
-    var kp is slice of f32 = tensor_data_ptr(k)
-    var vp is slice of f32 = tensor_data_ptr(v)
-    var op is slice of f32 = tensor_data_ptr(out)
+    var probs is Tensor
+    tensor_reset(&probs)
+    var use_probs is i32 = 0
+    if (*q).device == DEV_METAL then
+        use_probs = 1
+        if tensor_init_contiguous(&probs, DT_F32, (*q).device, 2, dims2) != 0 then
+            free(dims2)
+            tensor_free(&scores)
+            tensor_free(out)
+            return 1
+    free(dims2)
 
     var b0 is usize = 0
     while b0 < batch do
-        var i0 is usize = 0
-        while i0 < seq do
-            # scores[j] = dot(q[b,i,:], k[b,j,:]) * scale
-            var j0 is usize = 0
-            while j0 < seq do
-                var dot is f32 = 0.0
-                var d0 is usize = 0
-                var qbase is usize = ((b0 * seq + i0) * dim)
-                var kbase is usize = ((b0 * seq + j0) * dim)
-                while d0 < dim do
-                    dot = dot + qp[qbase + d0] * kp[kbase + d0]
-                    d0 = d0 + 1
-                tmp[j0] = dot * scale
-                j0 = j0 + 1
-            softmax_inplace_f32(tmp, seq)
-            # out[b,i,:] = sum_j tmp[j] * v[b,j,:]
-            var d1 is usize = 0
-            var obase is usize = ((b0 * seq + i0) * dim)
-            while d1 < dim do
-                var acc is f32 = 0.0
-                var jj is usize = 0
-                while jj < seq do
-                    var vbase is usize = ((b0 * seq + jj) * dim)
-                    acc = acc + tmp[jj] * vp[vbase + d1]
-                    jj = jj + 1
-                op[obase + d1] = acc
-                d1 = d1 + 1
-            i0 = i0 + 1
+        # q2d,k2d,v2d,out2d views: (seq, dim)
+        var qb is Tensor
+        var kb is Tensor
+        var vb is Tensor
+        var ob is Tensor
+        tensor_reset(&qb)
+        tensor_reset(&kb)
+        tensor_reset(&vb)
+        tensor_reset(&ob)
+        if tensor_index(&qb, q, 0, b0) != 0 then
+            if use_probs != 0 then
+                tensor_free(&probs)
+            tensor_free(&scores)
+            tensor_free(out)
+            return 1
+        if tensor_index(&kb, k, 0, b0) != 0 then
+            tensor_free(&qb)
+            if use_probs != 0 then
+                tensor_free(&probs)
+            tensor_free(&scores)
+            tensor_free(out)
+            return 1
+        if tensor_index(&vb, v, 0, b0) != 0 then
+            tensor_free(&kb)
+            tensor_free(&qb)
+            if use_probs != 0 then
+                tensor_free(&probs)
+            tensor_free(&scores)
+            tensor_free(out)
+            return 1
+        if tensor_index(&ob, out, 0, b0) != 0 then
+            tensor_free(&vb)
+            tensor_free(&kb)
+            tensor_free(&qb)
+            if use_probs != 0 then
+                tensor_free(&probs)
+            tensor_free(&scores)
+            tensor_free(out)
+            return 1
+
+        # scores = scale * (q @ k^T)
+        if tensor_gemm_f32_into(&scores, &qb, GEMM_TRANS_N, &kb, GEMM_TRANS_T, scale, 0.0) != 0 then
+            tensor_free(&ob)
+            tensor_free(&vb)
+            tensor_free(&kb)
+            tensor_free(&qb)
+            if use_probs != 0 then
+                tensor_free(&probs)
+            tensor_free(&scores)
+            tensor_free(out)
+            return 1
+
+        if use_probs != 0 then
+            # probs = softmax(scores) along last dim
+            if metal_softmax_rows_f32(probs.buf.base, tensor_total_byte_off(&probs), scores.buf.base, tensor_total_byte_off(&scores), seq, seq) != 0 then
+                tensor_free(&ob)
+                tensor_free(&vb)
+                tensor_free(&kb)
+                tensor_free(&qb)
+                tensor_free(&probs)
+                tensor_free(&scores)
+                tensor_free(out)
+                return 1
+            # out = probs @ v
+            if tensor_gemm_f32_into(&ob, &probs, GEMM_TRANS_N, &vb, GEMM_TRANS_N, 1.0, 0.0) != 0 then
+                tensor_free(&ob)
+                tensor_free(&vb)
+                tensor_free(&kb)
+                tensor_free(&qb)
+                tensor_free(&probs)
+                tensor_free(&scores)
+                tensor_free(out)
+                return 1
+        else
+            # softmax(scores) in-place for CPU
+            var base is MutString = tensor_data_ptr(&scores)
+            var r is usize = 0
+            while r < seq do
+                var off is usize = r * seq * 4
+                var rp is MutString = base + off
+                var row is slice of f32 = rp
+                softmax_inplace_f32(row, seq)
+                r = r + 1
+            # out = scores @ v
+            if tensor_gemm_f32_into(&ob, &scores, GEMM_TRANS_N, &vb, GEMM_TRANS_N, 1.0, 0.0) != 0 then
+                tensor_free(&ob)
+                tensor_free(&vb)
+                tensor_free(&kb)
+                tensor_free(&qb)
+                tensor_free(&scores)
+                tensor_free(out)
+                return 1
+
+        tensor_free(&ob)
+        tensor_free(&vb)
+        tensor_free(&kb)
+        tensor_free(&qb)
         b0 = b0 + 1
 
-    free(tmp)
+    if use_probs != 0 then
+        tensor_free(&probs)
+    tensor_free(&scores)
     return 0
 
 

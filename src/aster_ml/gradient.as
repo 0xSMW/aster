@@ -14,6 +14,7 @@ use core.libc
 use aster_ml.tensor
 use aster_ml.dtype
 use aster_ml.device
+use aster_ml.runtime.ops_metal
 
 
 const GT_NODE_NONE is i32 = 0
@@ -96,6 +97,12 @@ def tensor_add_inplace_f32(dst is mut ref Tensor, src is mut ref Tensor) returns
     if tensor_numel(dst) != tensor_numel(src) then
         return 1
     var n is usize = tensor_numel(dst)
+
+    if (*dst).device == DEV_METAL then
+        if metal_add_f32((*dst).buf.base, tensor_total_byte_off(dst), (*dst).buf.base, tensor_total_byte_off(dst), (*src).buf.base, tensor_total_byte_off(src), n) != 0 then
+            return 1
+        return 0
+
     var dp is slice of f32 = tensor_data_ptr(dst)
     var sp is slice of f32 = tensor_data_ptr(src)
     var i is usize = 0
@@ -122,7 +129,9 @@ def tensor_add_scalar_inplace_f32(dst is mut ref Tensor, v is f32) returns i32
 def grad_tensor_init_leaf(out is mut ref GradTensor, ndim is usize, dims is slice of usize, requires_grad is i32) returns i32
     grad_tensor_reset(out)
     (*out).requires_grad = requires_grad
-    if tensor_init_contiguous(&(*out).data, DT_F32, DEV_CPU, ndim, dims) != 0 then
+    # Default device is controlled by ASTER_ML_DEVICE ("cpu"|"metal").
+    var dev is i32 = device_default()
+    if tensor_init_contiguous(&(*out).data, DT_F32, dev, ndim, dims) != 0 then
         grad_tensor_free(out)
         grad_tensor_reset(out)
         return 1
@@ -455,9 +464,14 @@ def grad_tensor_backward_visit(t is mut ref GradTensor) returns i32
         if grad_tensor_alloc_grad(a) != 0 then
             return 1
         # scalar grad broadcast
-        var gp is slice of f32 = tensor_data_ptr(&(*t).grad)
-        if tensor_add_scalar_inplace_f32(&(*a).grad, gp[0]) != 0 then
-            return 1
+        if (*a).grad.device == DEV_METAL then
+            var n_elems is usize = tensor_numel(&(*a).grad)
+            if metal_add_scalar_ptr_f32((*a).grad.buf.base, tensor_total_byte_off(&(*a).grad), (*t).grad.buf.base, tensor_total_byte_off(&(*t).grad), n_elems) != 0 then
+                return 1
+        else
+            var gp is slice of f32 = tensor_data_ptr(&(*t).grad)
+            if tensor_add_scalar_inplace_f32(&(*a).grad, gp[0]) != 0 then
+                return 1
         return grad_tensor_backward_visit(a)
 
     if (*n).op == GT_NODE_MUL then
@@ -535,41 +549,16 @@ def grad_tensor_backward_visit(t is mut ref GradTensor) returns i32
             if grad_tensor_alloc_grad(b) != 0 then
                 return 1
 
-        # grad_a += grad_out.matmul(b^T)
+        # Fast path: allocation-free GEMM accumulation.
+        # grad_a += grad_out * B^T
         if ra != 0 then
-            var bt is Tensor
-            tensor_reset(&bt)
-            if tensor_transpose_2d_contig_f32(&bt, &(*b).data) != 0 then
+            if tensor_gemm_f32_into(&(*a).grad, &(*t).grad, GEMM_TRANS_N, &(*b).data, GEMM_TRANS_T, 1.0, 1.0) != 0 then
                 return 1
-            var ga is Tensor
-            tensor_reset(&ga)
-            if tensor_matmul_f32(&ga, &(*t).grad, &bt) != 0 then
-                tensor_free(&bt)
-                return 1
-            if tensor_add_inplace_f32(&(*a).grad, &ga) != 0 then
-                tensor_free(&ga)
-                tensor_free(&bt)
-                return 1
-            tensor_free(&ga)
-            tensor_free(&bt)
 
-        # grad_b += a^T.matmul(grad_out)
+        # grad_b += A^T * grad_out
         if rb != 0 then
-            var at is Tensor
-            tensor_reset(&at)
-            if tensor_transpose_2d_contig_f32(&at, &(*a).data) != 0 then
+            if tensor_gemm_f32_into(&(*b).grad, &(*a).data, GEMM_TRANS_T, &(*t).grad, GEMM_TRANS_N, 1.0, 1.0) != 0 then
                 return 1
-            var gb is Tensor
-            tensor_reset(&gb)
-            if tensor_matmul_f32(&gb, &at, &(*t).grad) != 0 then
-                tensor_free(&at)
-                return 1
-            if tensor_add_inplace_f32(&(*b).grad, &gb) != 0 then
-                tensor_free(&gb)
-                tensor_free(&at)
-                return 1
-            tensor_free(&gb)
-            tensor_free(&at)
 
         if ra != 0 then
             if grad_tensor_backward_visit(a) != 0 then

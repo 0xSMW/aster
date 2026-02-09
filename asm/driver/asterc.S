@@ -50,7 +50,7 @@ dash_Wl_framework_accel:
 dash_Wl_framework_net:
     .asciz "-Wl,-framework,Security,-framework,CoreFoundation"
 dash_Wl_framework_metal:
-    .asciz "-Wl,-framework,Metal,-framework,Foundation"
+    .asciz "-Wl,-framework,Metal,-framework,Foundation,-framework,MetalPerformanceShaders"
 env_debug:
     .asciz "ASTER_DEBUG"
 env_olevel:
@@ -437,6 +437,17 @@ FUNC_BEGIN main
     add x22, x22, #8
 
 .Lmaybe_accel:
+    // Auto: link Accelerate for BLAS when the unit imports aster_ml.runtime.ops_blas.
+    ldr x9, [sp, #OFF_IN_FP]     // AsterUnit*
+    ldr w10, [x9, #56]           // u->flags
+    tbz w10, #2, .Lmaybe_accel_env   // UNIT_FLAG_ACCEL
+    adrp x2, dash_Wl_framework_accel@PAGE
+    add x2, x2, dash_Wl_framework_accel@PAGEOFF
+    str x2, [x22]
+    add x22, x22, #8
+    b .Lmaybe_net_fw
+
+.Lmaybe_accel_env:
     // Optional: link Accelerate for BLAS (`-Wl,-framework,Accelerate`).
     // Enabled via env var ASTER_LINK_ACCELERATE=1.
     adrp x0, env_link_accel@PAGE
@@ -1049,6 +1060,19 @@ FUNC_BEGIN main
     movq %r10, OFF_STATUS(%rsp)
 
 .Lmaybe_accel_x86:
+    // Auto: link Accelerate for BLAS when the unit imports aster_ml.runtime.ops_blas.
+    movq OFF_IN_FP(%rsp), %r11 // AsterUnit*
+    movl 56(%r11), %ecx        // u->flags
+    testl $4, %ecx             // UNIT_FLAG_ACCEL
+    je .Lmaybe_accel_env_x86
+    leaq dash_Wl_framework_accel(%rip), %rax
+    movq OFF_STATUS(%rsp), %r10
+    movq %rax, 0(%r10)
+    addq $8, %r10
+    movq %r10, OFF_STATUS(%rsp)
+    jmp .Lmaybe_net_fw_x86
+
+.Lmaybe_accel_env_x86:
     // Optional: link Accelerate for BLAS (`-Wl,-framework,Accelerate`).
     // Enabled via env var ASTER_LINK_ACCELERATE=1.
     leaq env_link_accel(%rip), %rdi
