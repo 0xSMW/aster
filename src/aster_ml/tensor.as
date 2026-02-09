@@ -13,6 +13,7 @@ use aster_ml.buffer
 use aster_ml.dtype
 use aster_ml.device
 use aster_ml.runtime.ops_metal
+use aster_ml.runtime.ops_blas
 
 
 struct Tensor
@@ -160,6 +161,10 @@ def tensor_data_ptr(t is mut ref Tensor) returns MutString
     # Returns the pointer to logical element 0 (may be non-contiguous beyond that).
     if (*t).buf.data is null then
         return null
+    if (*t).device == DEV_METAL then
+        # In async mode, Metal ops may still be queued. Sync before CPU touches shared memory.
+        if metal_sync() != 0 then
+            return null
     return (*t).buf.data + (*t).byte_off
 
 
@@ -228,6 +233,9 @@ def tensor_fill_f32(t is mut ref Tensor, v is f32) returns i32
     if tensor_is_contiguous(t) == 0 then
         return 1
     var n is usize = tensor_numel(t)
+    if (*t).device == DEV_METAL then
+        var off is usize = buffer_offset_bytes(&(*t).buf) + (*t).byte_off
+        return metal_fill_f32((*t).buf.base, off, n, v)
     var p is slice of f32 = tensor_data_ptr(t)
     var i is usize = 0
     while i < n do
@@ -729,11 +737,29 @@ def tensor_tolist_f32(out_ptr is mut ref MutString, out_len is mut ref usize, t 
 def tensor_sum_all_f32(out is mut ref Tensor, t is mut ref Tensor) returns i32
     if (*t).dtype != DT_F32 then
         return 1
-    if tensor_from_scalar_f32(out, 0.0) != 0 then
-        return 1
-    var acc is f32 = 0.0
     var n is usize = tensor_numel(t)
 
+    # scalar output on the same device as `t` (so Metal stays on-device until synced)
+    if tensor_init_contiguous(out, DT_F32, (*t).device, 0, null) != 0 then
+        return 1
+    if n == 0 then
+        if tensor_fill_f32(out, 0.0) != 0 then
+            tensor_free(out)
+            return 1
+        return 0
+
+    if (*t).device == DEV_METAL then
+        if tensor_is_contiguous(t) == 0 then
+            tensor_free(out)
+            return 1
+        var out_off is usize = buffer_offset_bytes(&(*out).buf) + (*out).byte_off
+        var in_off is usize = buffer_offset_bytes(&(*t).buf) + (*t).byte_off
+        if metal_sum_all_f32((*out).buf.base, out_off, (*t).buf.base, in_off, n) != 0 then
+            tensor_free(out)
+            return 1
+        return 0
+
+    var acc is f32 = 0.0
     if tensor_is_contiguous(t) != 0 then
         var p is slice of f32 = tensor_data_ptr(t)
         var i is usize = 0
@@ -1131,6 +1157,16 @@ def tensor_add_f32(out is mut ref Tensor, a is mut ref Tensor, b is mut ref Tens
 
     # fast path: all contiguous
     if tensor_is_contiguous(&av) != 0 and tensor_is_contiguous(&bv) != 0 then
+        if (*a).device == DEV_METAL then
+            if metal_add_f32((*out).buf.base, tensor_total_byte_off(out), av.buf.base, tensor_total_byte_off(&av), bv.buf.base, tensor_total_byte_off(&bv), n) != 0 then
+                tensor_free(&bv)
+                tensor_free(&av)
+                tensor_free(out)
+                return 1
+            tensor_free(&bv)
+            tensor_free(&av)
+            return 0
+
         var op is slice of f32 = tensor_data_ptr(out)
         var ap is slice of f32 = tensor_data_ptr(&av)
         var bp is slice of f32 = tensor_data_ptr(&bv)
@@ -1255,6 +1291,16 @@ def tensor_mul_f32(out is mut ref Tensor, a is mut ref Tensor, b is mut ref Tens
         return 0
 
     if tensor_is_contiguous(&av) != 0 and tensor_is_contiguous(&bv) != 0 then
+        if (*a).device == DEV_METAL then
+            if metal_mul_f32((*out).buf.base, tensor_total_byte_off(out), av.buf.base, tensor_total_byte_off(&av), bv.buf.base, tensor_total_byte_off(&bv), n) != 0 then
+                tensor_free(&bv)
+                tensor_free(&av)
+                tensor_free(out)
+                return 1
+            tensor_free(&bv)
+            tensor_free(&av)
+            return 0
+
         var op is slice of f32 = tensor_data_ptr(out)
         var ap is slice of f32 = tensor_data_ptr(&av)
         var bp is slice of f32 = tensor_data_ptr(&bv)
@@ -1315,6 +1361,12 @@ def tensor_relu_f32(out is mut ref Tensor, a is mut ref Tensor) returns i32
     if n == 0 then
         return 0
     if tensor_is_contiguous(a) != 0 then
+        if (*a).device == DEV_METAL then
+            if metal_relu_f32((*out).buf.base, tensor_total_byte_off(out), (*a).buf.base, tensor_total_byte_off(a), n) != 0 then
+                tensor_free(out)
+                return 1
+            return 0
+
         var ap is slice of f32 = tensor_data_ptr(a)
         var op is slice of f32 = tensor_data_ptr(out)
         var i is usize = 0
@@ -1364,6 +1416,91 @@ def tensor_relu_f32(out is mut ref Tensor, a is mut ref Tensor) returns i32
     return 0
 
 
+const GEMM_TRANS_N is i32 = 0
+const GEMM_TRANS_T is i32 = 1
+
+def tensor_gemm_f32_into(out is mut ref Tensor, a is mut ref Tensor, trans_a is i32, b is mut ref Tensor, trans_b is i32, alpha is f32, beta is f32) returns i32
+    # out := alpha * op(a) * op(b) + beta * out
+    #
+    # Row-major contiguous only for now.
+    if (*out).dtype != DT_F32 or (*a).dtype != DT_F32 or (*b).dtype != DT_F32 then
+        return 1
+    if (*out).device != (*a).device or (*out).device != (*b).device then
+        return 1
+    if (*out).ndim != 2 or (*a).ndim != 2 or (*b).ndim != 2 then
+        return 1
+    if tensor_is_contiguous(out) == 0 or tensor_is_contiguous(a) == 0 or tensor_is_contiguous(b) == 0 then
+        return 1
+
+    var ash is slice of usize = (*a).shape
+    var bsh is slice of usize = (*b).shape
+    var osh is slice of usize = (*out).shape
+
+    var a0 is usize = ash[0]
+    var a1 is usize = ash[1]
+    var b0 is usize = bsh[0]
+    var b1 is usize = bsh[1]
+
+    var m is usize = a0
+    var k is usize = a1
+    if trans_a != 0 then
+        m = a1
+        k = a0
+
+    var kb is usize = b0
+    var n is usize = b1
+    if trans_b != 0 then
+        kb = b1
+        n = b0
+
+    if kb != k then
+        return 1
+    if osh[0] != m or osh[1] != n then
+        return 1
+
+    if m == 0 or n == 0 then
+        return 0
+    if k == 0 then
+        # out := beta*out (product is zero)
+        if beta == 0.0 then
+            return tensor_fill_f32(out, 0.0)
+        if beta == 1.0 then
+            return 0
+        var op0 is slice of f32 = tensor_data_ptr(out)
+        var nn is usize = m * n
+        var i0 is usize = 0
+        while i0 < nn do
+            op0[i0] = op0[i0] * beta
+            i0 = i0 + 1
+        return 0
+
+    if (*a).device == DEV_CPU then
+        var ta is i32 = CBLAS_NO_TRANS
+        var tb is i32 = CBLAS_NO_TRANS
+        if trans_a != 0 then
+            ta = CBLAS_TRANS
+        if trans_b != 0 then
+            tb = CBLAS_TRANS
+
+        # For RowMajor contiguous matrices, leading dimensions are the stored column counts.
+        var lda is i32 = a1
+        var ldb is i32 = b1
+        var ldc is i32 = osh[1]
+
+        var ap is slice of f32 = tensor_data_ptr(a)
+        var bp is slice of f32 = tensor_data_ptr(b)
+        var op is slice of f32 = tensor_data_ptr(out)
+        cblas_sgemm(CBLAS_ROW_MAJOR, ta, tb, m, n, k, alpha, ap, lda, bp, ldb, beta, op, ldc)
+        return 0
+
+    if (*a).device == DEV_METAL then
+        if metal_gemm_f32((*out).buf.base, tensor_total_byte_off(out), (*a).buf.base, tensor_total_byte_off(a), (*b).buf.base, tensor_total_byte_off(b), m, n, k, trans_a, trans_b, alpha, beta) != 0 then
+            return 1
+        return 0
+
+    return 1
+
+
 def tensor_matmul_f32(out is mut ref Tensor, a is mut ref Tensor, b is mut ref Tensor) returns i32
     # a: (m,k), b: (k,n), out: (m,n)
     if (*a).dtype != DT_F32 or (*b).dtype != DT_F32 then
@@ -1390,37 +1527,10 @@ def tensor_matmul_f32(out is mut ref Tensor, a is mut ref Tensor, b is mut ref T
         return 1
     free(dims)
 
-    # Metal fast path (contiguous row-major only).
-    if (*a).device == DEV_METAL then
-        if tensor_is_contiguous(a) == 0 or tensor_is_contiguous(b) == 0 then
-            tensor_free(out)
-            return 1
-        if tensor_is_contiguous(out) == 0 then
-            tensor_free(out)
-            return 1
-        # Call metal kernel via buffer bases + byte offsets.
-        if metal_matmul_f32((*out).buf.base, tensor_total_byte_off(out), (*a).buf.base, tensor_total_byte_off(a), (*b).buf.base, tensor_total_byte_off(b), m, k, n) != 0 then
-            tensor_free(out)
-            return 1
-        return 0
-
-    # CPU: require contiguous for now.
     if tensor_is_contiguous(a) == 0 or tensor_is_contiguous(b) == 0 then
         tensor_free(out)
         return 1
-    var ap is slice of f32 = tensor_data_ptr(a)
-    var bp is slice of f32 = tensor_data_ptr(b)
-    var op is slice of f32 = tensor_data_ptr(out)
-    var i is usize = 0
-    while i < m do
-        var j is usize = 0
-        while j < n do
-            var acc is f32 = 0.0
-            var p is usize = 0
-            while p < k do
-                acc = acc + ap[i * k + p] * bp[p * n + j]
-                p = p + 1
-            op[i * n + j] = acc
-            j = j + 1
-        i = i + 1
+    if tensor_gemm_f32_into(out, a, GEMM_TRANS_N, b, GEMM_TRANS_N, 1.0, 0.0) != 0 then
+        tensor_free(out)
+        return 1
     return 0
