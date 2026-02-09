@@ -22,13 +22,23 @@ def fill_linspace_f32(p is slice of f32, n is usize, scale is f32) returns ()
         i = i + 1
     return
 
+def env_usize(name is String, default is usize) returns usize
+    var s is String = getenv(name)
+    if s is null then
+        return default
+    var n is i32 = atoi(s)
+    if n <= 0 then
+        return default
+    return n
+
 
 def main() returns i32
-    var batch is usize = 32
-    var in_dim is usize = 64
-    var hid_dim is usize = 64
-    var out_dim is usize = 32
-    var iters is usize = 10
+    var batch is usize = env_usize("ML_BENCH_TRAIN_MLP_BATCH", 32)
+    var in_dim is usize = env_usize("ML_BENCH_TRAIN_MLP_IN_DIM", 64)
+    var hid_dim is usize = env_usize("ML_BENCH_TRAIN_MLP_HID_DIM", 64)
+    var out_dim is usize = env_usize("ML_BENCH_TRAIN_MLP_OUT_DIM", 32)
+    var iters is usize = env_usize("ML_BENCH_TRAIN_MLP_ITERS", 10)
+    var warmup is usize = env_usize("ASTER_INNER_WARMUP", 1)
 
     # Inputs (no grad).
     var dimsx is slice of usize = malloc(2 * 8)
@@ -94,6 +104,55 @@ def main() returns i32
         return 1
 
     var checksum is f32 = 0.0
+
+    # Inner warmup: compile/initialize device kernels outside the timed region.
+    var w is usize = 0
+    while w < warmup do
+        if grad_tensor_zero_grad(&l1.w) != 0 then
+            return 1
+        if grad_tensor_zero_grad(&l2.w) != 0 then
+            return 1
+
+        var h_w is GradTensor
+        var h2_w is GradTensor
+        var yhat_w is GradTensor
+        var diff_w is GradTensor
+        var diff2_w is GradTensor
+        var loss_w is GradTensor
+
+        if linear_forward(&h_w, &x, &l1) != 0 then
+            return 1
+        if grad_tensor_relu(&h2_w, &h_w) != 0 then
+            return 1
+        if linear_forward(&yhat_w, &h2_w, &l2) != 0 then
+            return 1
+        if grad_tensor_add(&diff_w, &yhat_w, &yneg) != 0 then
+            return 1
+        if grad_tensor_mul(&diff2_w, &diff_w, &diff_w) != 0 then
+            return 1
+        if grad_tensor_sum_all(&loss_w, &diff2_w) != 0 then
+            return 1
+        if grad_tensor_backward(&loss_w) != 0 then
+            return 1
+
+        var lp_w is slice of f32 = tensor_data_ptr(&loss_w.data)
+        checksum = checksum + lp_w[0]
+
+        adamw_tick(&opt)
+        if adamw_step(&opt, &l1.w, &st1) != 0 then
+            return 1
+        if adamw_step(&opt, &l2.w, &st2) != 0 then
+            return 1
+
+        grad_tensor_free(&loss_w)
+        grad_tensor_free(&diff2_w)
+        grad_tensor_free(&diff_w)
+        grad_tensor_free(&yhat_w)
+        grad_tensor_free(&h2_w)
+        grad_tensor_free(&h_w)
+
+        w = w + 1
+
     var t0 is u64 = now_ns()
 
     var step is usize = 0
@@ -157,4 +216,3 @@ def main() returns i32
     grad_tensor_free(&yneg)
     grad_tensor_free(&x)
     return 0
-
