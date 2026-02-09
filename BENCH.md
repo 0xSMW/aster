@@ -2535,3 +2535,83 @@ Date: 2026-02-07
 Notes:
 - All ML benchmarks are compiled from `.as` sources by the real `asterc` (no shims).
 - `compile noop` is a no-op rebuild with `ASTER_CACHE=1` and a warm cache dir for that bench.
+
+## Run 060 — ML compare (Aster vs python tinygrad, CPU)
+Command: `bash tools/ml/bench/compare.sh` (ML_COMPARE_RUNS=7, ML_COMPARE_WARMUP=1, ML_COMPARE_TINYGRAD_CACHE_MODE=warm, ML_COMPARE_TINYGRAD_INNER_WARMUP=1, ASTER_ML_DEVICE=cpu)
+
+Date: 2026-02-08
+
+### Toolchains
+- host: Darwin Stephens-MacBook-Pro.local 24.6.0 arm64
+- clang: Apple clang 17.0.0 (clang-1700.6.3.2)
+- rustc: rustc 1.92.0 (ded5c06cf 2025-12-08) (Homebrew)
+- python3: Python 3.14.2
+- tinygrad sha: 510b65489ec6aa9b5fd7d0be5fe14dfab0b163c9
+
+### Runtime (median ns)
+| bench | aster median | aster stdev | tinygrad median | tinygrad stdev | aster/tinygrad |
+|---|---:|---:|---:|---:|---:|
+| autograd_matmul | 1469000 | 109654 | 31704000 | 234692 | 0.046x |
+| train_mlp | 2726000 | 270007 | 147547000 | 726317 | 0.018x |
+| sdpa_forward | 534000 | 67017 | 18007000 | 169918 | 0.030x |
+
+### Aster Compile Time (ns)
+| bench | compile clean ns | compile noop ns |
+|---|---:|---:|
+| autograd_matmul | 445401000 | 22977000 |
+| train_mlp | 526734000 | 24917000 |
+| sdpa_forward | 524766000 | 24464000 |
+
+Notes:
+- tinygrad uses a per-benchmark `CACHEDB` under `.context/ml/bench/compare_out/` for determinism.
+- `tinygrad inner warmup=1` runs a single untimed iteration inside each python process to populate in-process caches (compile/setup happens outside the timed region).
+
+## Run 061 — ML compare (Aster vs python tinygrad, big profile)
+Commands:
+- CPU: `ML_COMPARE_DEVICE=cpu ML_BENCH_PROFILE=big bash tools/ml/bench/compare.sh` (ML_COMPARE_RUNS=7, ML_COMPARE_WARMUP=1, ML_COMPARE_TINYGRAD_CACHE_MODE=warm, ML_COMPARE_TINYGRAD_INNER_WARMUP=1)
+- Metal: `ML_COMPARE_DEVICE=metal ML_BENCH_PROFILE=big bash tools/ml/bench/compare.sh` (same config; `aster_metal_async` defaults to 1 on Metal)
+
+Date: 2026-02-08
+
+### Toolchains
+- host: Darwin Stephens-MacBook-Pro.local 24.6.0 arm64
+- clang: Apple clang 17.0.0 (clang-1700.6.4.2)
+- rustc: rustc 1.92.0 (ded5c06cf 2025-12-08) (Homebrew)
+- python3: Python 3.14.2
+- tinygrad sha: 510b65489ec6aa9b5fd7d0be5fe14dfab0b163c9
+
+### CPU Runtime (median ns)
+Config: `aster_inner_warmup=1`, `aster_metal_async=0`
+
+| bench | aster median | aster stdev | tinygrad median | tinygrad stdev | aster/tinygrad |
+|---|---:|---:|---:|---:|---:|
+| autograd_matmul | 1678000 | 234804 | 12813000 | 445242 | 0.131x |
+| train_mlp | 2195000 | 455778 | 112443000 | 872046 | 0.020x |
+| sdpa_forward | 1392000 | 64517 | 9198000 | 214354 | 0.151x |
+
+### CPU Aster Compile Time (ns)
+| bench | compile clean ns | compile noop ns |
+|---|---:|---:|
+| autograd_matmul | 483522000 | 25864000 |
+| train_mlp | 565308000 | 24213000 |
+| sdpa_forward | 562668000 | 24230000 |
+
+### Metal Runtime (median ns)
+Config: `aster_inner_warmup=1`, `aster_metal_async=1`
+
+| bench | aster median | aster stdev | tinygrad median | tinygrad stdev | aster/tinygrad |
+|---|---:|---:|---:|---:|---:|
+| autograd_matmul | 8876000 | 2035675 | 13621000 | 194873 | 0.652x |
+| train_mlp | 10518000 | 1453160 | 117723000 | 1552613 | 0.089x |
+| sdpa_forward | 3822000 | 1046891 | 9794000 | 441275 | 0.390x |
+
+### Metal Aster Compile Time (ns)
+| bench | compile clean ns | compile noop ns |
+|---|---:|---:|
+| autograd_matmul | 488167000 | 24446000 |
+| train_mlp | 573057000 | 24847000 |
+| sdpa_forward | 580634000 | 25189000 |
+
+Notes:
+- `aster_inner_warmup=1` runs one untimed iteration inside each Aster process, so device/kernel initialization does not pollute steady-state timings.
+- `aster_metal_async=1` batches Metal ops into a single pending command buffer until a sync point (typically when CPU touches tensor memory).

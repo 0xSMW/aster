@@ -166,6 +166,8 @@ Legend: [x] done, [ ] todo, [~] in progress
       Run representative end-to-end workloads (MNIST training, BERT-like, Whisper-like, and LLM GGUF inference) as a production gate.
 - [x] ML: ML benchmarks (new BENCH epoch; runtime + compile time).
       Add ML benchmark set(s) (training step time + inference throughput/latency) and track deltas in `BENCH.md`.
+- [x] ML: perf compare harness vs python tinygrad (Aster vs tinygrad).
+      Add a deterministic runner that executes equivalent workloads in Aster (`aster_ml`) and python tinygrad and emits JSON/Markdown reports.
 
 ### 8) Algorithmic Conformance Suite (15 LeetCode Hard Problems in Native Aster)
 - [x] Define the suite contract and wire it into the green gate.
