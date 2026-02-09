@@ -21,8 +21,13 @@ def repo_root() -> str:
 
 
 def add_tinygrad_to_path() -> None:
-    # Use the repo-cloned reference tinygrad as the oracle.
-    tg = os.path.join(repo_root(), "libraries", "tinygrad")
+    # Use a local tinygrad checkout as the oracle.
+    tg = os.environ.get("TINYGRAD_DIR") or os.path.join(repo_root(), "libraries", "tinygrad")
+    if not os.path.isdir(os.path.join(tg, "tinygrad")):
+        sys.stderr.write(f"error: tinygrad not found at {tg}\n")
+        sys.stderr.write("hint: git clone https://github.com/tinygrad/tinygrad.git libraries/tinygrad\n")
+        sys.stderr.write("hint: or set TINYGRAD_DIR=/path/to/tinygrad\n")
+        raise SystemExit(2)
     sys.path.insert(0, tg)
 
 

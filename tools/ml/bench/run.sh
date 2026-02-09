@@ -30,6 +30,27 @@ echo "- python3: $(python3 --version)"
 echo ""
 
 RUNS="${ML_BENCH_RUNS:-7}"
+PROFILE="${ML_BENCH_PROFILE:-small}" # small|big
+
+# Optional convenience profile to reduce command-line noise. Env var overrides win.
+if [[ "$PROFILE" == "big" ]]; then
+  export ML_BENCH_AUTOGRAD_MATMUL_M="${ML_BENCH_AUTOGRAD_MATMUL_M:-256}"
+  export ML_BENCH_AUTOGRAD_MATMUL_K="${ML_BENCH_AUTOGRAD_MATMUL_K:-256}"
+  export ML_BENCH_AUTOGRAD_MATMUL_N="${ML_BENCH_AUTOGRAD_MATMUL_N:-256}"
+  export ML_BENCH_AUTOGRAD_MATMUL_ITERS="${ML_BENCH_AUTOGRAD_MATMUL_ITERS:-10}"
+
+  export ML_BENCH_TRAIN_MLP_BATCH="${ML_BENCH_TRAIN_MLP_BATCH:-128}"
+  export ML_BENCH_TRAIN_MLP_IN_DIM="${ML_BENCH_TRAIN_MLP_IN_DIM:-256}"
+  export ML_BENCH_TRAIN_MLP_HID_DIM="${ML_BENCH_TRAIN_MLP_HID_DIM:-256}"
+  export ML_BENCH_TRAIN_MLP_OUT_DIM="${ML_BENCH_TRAIN_MLP_OUT_DIM:-128}"
+  export ML_BENCH_TRAIN_MLP_ITERS="${ML_BENCH_TRAIN_MLP_ITERS:-5}"
+
+  export ML_BENCH_SDPA_BATCH="${ML_BENCH_SDPA_BATCH:-1}"
+  export ML_BENCH_SDPA_SEQ="${ML_BENCH_SDPA_SEQ:-256}"
+  export ML_BENCH_SDPA_DIM="${ML_BENCH_SDPA_DIM:-256}"
+  export ML_BENCH_SDPA_ITERS="${ML_BENCH_SDPA_ITERS:-5}"
+fi
+
 BENCHES=(
   autograd_matmul
   train_mlp
